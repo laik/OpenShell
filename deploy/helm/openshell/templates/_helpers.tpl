@@ -313,6 +313,26 @@ Namespace where Kubernetes Secret-backed provider credentials live.
 {{- end -}}
 {{- end }}
 
+{{/* Whether the Vault driver is read-only: the gateway never writes or
+deletes Vault secrets, only resolves vault:// references. */}}
+{{- define "openshell.vaultReadOnly" -}}
+{{- $gatewayConfig := .Values.gatewayConfig | default dict -}}
+{{- $vaultTable := get $gatewayConfig "openshell.credential_drivers.vault" | default dict -}}
+{{- if hasKey $vaultTable "read_only" -}}
+{{- if eq ($vaultTable.read_only | toString) "true" -}}true{{- end -}}
+{{- else if .Values.server.credentialDrivers.vault.readOnly -}}true{{- end -}}
+{{- end }}
+
+{{/* Whether a credential driver owns gateway-managed storage (provider
+values, SSH host keys, refresh material). Read-only Vault resolves references
+only and does not count as storage, so the default encrypted database store
+applies when it is the only enabled driver. */}}
+{{- define "openshell.credentialStorageDriverEnabled" -}}
+{{- if eq (include "openshell.credentialDriverEnabled" (list . "kubernetes-secrets")) "true" -}}true
+{{- else if and (eq (include "openshell.credentialDriverEnabled" (list . "vault")) "true") (ne (include "openshell.vaultReadOnly" .) "true") -}}true
+{{- end -}}
+{{- end }}
+
 {{/*
 Name of the Secret holding the default credential storage key-encryption key.
 When server.credentialStorage.existingSecret is set, returns that name instead
@@ -802,7 +822,13 @@ Validate chart values that Helm would otherwise accept silently.
 {{- fail "gatewayConfig.openshell.gateway.credential_drivers must select exactly one backend or be omitted/null to use the chart default" -}}
 {{- end -}}
 {{- if gt (len $credentialDrivers) 1 -}}
-{{- fail "gatewayConfig.openshell.gateway.credential_drivers may select only one backend" -}}
+{{- $vaultTable := get $gatewayConfig "openshell.credential_drivers.vault" | default dict -}}
+{{- $legacyVault := .Values.server.credentialDrivers.vault | default dict -}}
+{{- $vaultReadOnly := or (eq (get $vaultTable "read_only" | toString) "true") (and $legacyVault.enabled $legacyVault.readOnly) -}}
+{{- $readOnlyPair := and (eq (len $credentialDrivers) 2) (has "vault" $credentialDrivers) (has "kubernetes-secrets" $credentialDrivers) $vaultReadOnly -}}
+{{- if not $readOnlyPair -}}
+{{- fail "gatewayConfig.openshell.gateway.credential_drivers may select only one backend (a read-only vault driver may accompany kubernetes-secrets)" -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 {{- $kubernetesConfig := include "openshell.effectiveKubernetesConfig" . | fromYaml -}}

@@ -69,6 +69,7 @@ struct VaultDriverSettings {
     mount: String,
     kv_version: KvVersion,
     reference_path_allowlist: Vec<String>,
+    read_only: bool,
     auth: VaultAuthSettings,
 }
 
@@ -99,6 +100,7 @@ struct VaultDriverConfig {
     mount: Option<String>,
     kv_version: Option<String>,
     reference_path_allowlist: Option<Vec<String>>,
+    read_only: Option<bool>,
     auth_method: Option<String>,
     role: Option<String>,
     kubernetes_auth_mount: Option<String>,
@@ -208,6 +210,11 @@ impl VaultCredentialDriver {
         if let Some(reference) = parse_reference_value(&request.value)? {
             return self.store_reference(&request, &reference).await;
         }
+        if self.settings.read_only {
+            return Err(Status::failed_precondition(
+                "vault credential driver is read-only; managed values must use the gateway credential storage, and Vault credentials must be vault:// references",
+            ));
+        }
         // A reference handle owns no OpenShell-stored object; replacing it
         // with a stored value starts a fresh managed lifecycle.
         let existing_handle = request
@@ -277,6 +284,11 @@ impl VaultCredentialDriver {
             .as_ref()
             .filter(|handle| !is_reference_handle(handle))
         {
+            if self.settings.read_only {
+                return Err(Status::failed_precondition(
+                    "vault credential driver is read-only; refusing to delete an OpenShell-managed Vault secret",
+                ));
+            }
             self.delete_managed_handle(
                 existing,
                 &request.workspace,
@@ -308,6 +320,16 @@ impl VaultCredentialDriver {
         let handle = Self::handle_from_request("delete", request.handle)?;
         if is_reference_handle(&handle) {
             // The external publishing system owns the referenced secret.
+            return Ok(());
+        }
+        if self.settings.read_only {
+            // A managed handle left over from a writable configuration must
+            // not block sandbox/provider deletion; the external system owns
+            // every Vault secret in read-only mode, including cleanup.
+            tracing::warn!(
+                handle = %handle.handle,
+                "read-only vault driver left a previously managed secret in Vault; the external owning system must clean it up"
+            );
             return Ok(());
         }
         self.delete_managed_handle(
@@ -839,6 +861,7 @@ impl VaultDriverSettings {
             mount,
             kv_version,
             reference_path_allowlist,
+            read_only: config.read_only.unwrap_or(false),
             auth,
         })
     }
@@ -880,6 +903,14 @@ impl ExternalVaultReference {
 
 fn is_reference_handle(handle: &CredentialHandle) -> bool {
     handle.handle.starts_with(REFERENCE_HANDLE_PREFIX)
+}
+
+/// True when a credential value uses the `vault://` reference scheme. The
+/// gateway uses this to route reference values to the Vault driver even when
+/// another driver owns managed storage.
+#[must_use]
+pub fn is_reference_value(value: &str) -> bool {
+    value.starts_with(REFERENCE_VALUE_SCHEME)
 }
 
 /// Recognize a `vault://` reference in a credential value. `Ok(None)` means
@@ -2573,6 +2604,146 @@ mod tests {
                 "expected rejection of {invalid}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn read_only_rejects_managed_store_and_never_deletes_legacy_secrets() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&mock_server)
+            .await;
+        let token = token_file("dev-token\n");
+        let driver = VaultCredentialDriver::from_config(&table(&[
+            ("address", toml::Value::String(mock_server.uri())),
+            ("auth_method", toml::Value::String("token_file".to_string())),
+            (
+                "token_path",
+                toml::Value::String(token.path().display().to_string()),
+            ),
+            ("read_only", toml::Value::Boolean(true)),
+        ]))
+        .unwrap();
+
+        let error = driver
+            .store_credential(StoreCredentialRequest {
+                provider: "nvidia-prod".to_string(),
+                credential_key: "NVIDIA_API_KEY".to_string(),
+                value: "nvapi-test".to_string(),
+                existing_handle: None,
+                workspace: "default".to_string(),
+                provider_id: "prov-123".to_string(),
+                object_id: "prov-123".to_string(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), Code::FailedPrecondition);
+        assert!(error.message().contains("read-only"));
+
+        // Deleting a legacy managed handle succeeds without touching Vault so
+        // sandbox deletion is never blocked by the mode switch.
+        driver
+            .delete_credential(DeleteCredentialRequest {
+                provider: "nvidia-prod".to_string(),
+                credential_key: "NVIDIA_API_KEY".to_string(),
+                handle: Some(handle(
+                    "v1:openshell/provider-credentials/default/prov-123/key",
+                )),
+                workspace: "default".to_string(),
+                provider_id: "prov-123".to_string(),
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn read_only_reference_lifecycle_never_writes() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/secret/data/myapp/token"))
+            .and(header("x-vault-token", "dev-token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": { "data": { "value": "published-v1" } }
+            })))
+            .mount(&mock_server)
+            .await;
+        let token = token_file("dev-token\n");
+        let driver = VaultCredentialDriver::from_config(&table(&[
+            ("address", toml::Value::String(mock_server.uri())),
+            ("auth_method", toml::Value::String("token_file".to_string())),
+            (
+                "token_path",
+                toml::Value::String(token.path().display().to_string()),
+            ),
+            ("read_only", toml::Value::Boolean(true)),
+            (
+                "reference_path_allowlist",
+                toml::Value::Array(vec![toml::Value::String("secret/myapp/".to_string())]),
+            ),
+        ]))
+        .unwrap();
+
+        let request = StoreCredentialRequest {
+            provider: "nvidia-prod".to_string(),
+            credential_key: "NVIDIA_API_KEY".to_string(),
+            value: "vault://secret/myapp/token#value".to_string(),
+            existing_handle: None,
+            workspace: "default".to_string(),
+            provider_id: "prov-123".to_string(),
+            object_id: "prov-123".to_string(),
+        };
+        let stored = driver.store_credential(request.clone()).await.unwrap();
+        assert!(stored.handle.starts_with(REFERENCE_HANDLE_PREFIX));
+
+        // A legacy managed handle must never be deleted from Vault in read-only mode.
+        let error = driver
+            .store_credential(StoreCredentialRequest {
+                existing_handle: Some(handle("v1:openshell/legacy")),
+                ..request.clone()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), Code::FailedPrecondition);
+
+        let resolved = driver
+            .resolve_credentials(vec![ResolveCredentialRequest {
+                request_id: "credential-0".to_string(),
+                provider: "nvidia-prod".to_string(),
+                credential_key: "NVIDIA_API_KEY".to_string(),
+                handle: Some(stored.clone()),
+                workspace: "default".to_string(),
+                provider_id: "prov-123".to_string(),
+            }])
+            .await
+            .unwrap();
+        assert_eq!(resolved[0].value, "published-v1");
+
+        driver
+            .delete_credential(DeleteCredentialRequest {
+                provider: "nvidia-prod".to_string(),
+                credential_key: "NVIDIA_API_KEY".to_string(),
+                handle: Some(stored),
+                workspace: "default".to_string(),
+                provider_id: "prov-123".to_string(),
+            })
+            .await
+            .unwrap();
     }
 
     #[test]

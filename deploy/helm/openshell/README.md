@@ -612,6 +612,7 @@ discovery endpoint or its TLS CA.
 | server.credentialDrivers.vault.kubernetesAuthMount | string | `"kubernetes"` | Vault Kubernetes auth mount. |
 | server.credentialDrivers.vault.kvVersion | string | `"2"` | Default KV engine version. Use "1" or "2". |
 | server.credentialDrivers.vault.mount | string | `"secret"` | Default KV mount name. |
+| server.credentialDrivers.vault.readOnly | bool | `false` | Read-only Vault: the gateway never writes or deletes Vault secrets. Provider credentials must be vault:// references; gateway-managed secrets (SSH host keys, refresh material) use the Kubernetes Secret driver when enabled, otherwise the default encrypted database store. May be combined with kubernetesSecrets.enabled. |
 | server.credentialDrivers.vault.referencePathAllowlist | list | `[]` | Path prefixes (mount/path) that read-only vault:// credential references may target, for example ["secret/tenant-a/"]. Empty = references rejected. |
 | server.credentialDrivers.vault.role | string | `""` | Vault Kubernetes auth role when authMethod is kubernetes. |
 | server.credentialDrivers.vault.serviceAccountTokenPath | string | `"/var/run/secrets/kubernetes.io/serviceaccount/token"` | ServiceAccount token path used for Kubernetes auth. |

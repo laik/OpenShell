@@ -208,16 +208,23 @@ Top-level lists represent TOML arrays of tables and preserve their YAML order. *
 {{- if and $hasConfiguredCredentialDrivers (eq (len $configuredCredentialDrivers) 0) -}}
 {{- fail "gatewayConfig.openshell.gateway.credential_drivers must select exactly one backend or be omitted/null to use the chart default" -}}
 {{- end -}}
-{{- if gt (len $configuredCredentialDrivers) 1 -}}
-{{- fail "gatewayConfig.openshell.gateway.credential_drivers may select only one backend" -}}
-{{- end -}}
 {{- $legacyKubernetesSecrets := get $legacyCredentialDrivers "kubernetesSecrets" | default dict -}}
 {{- $legacyVault := get $legacyCredentialDrivers "vault" | default dict -}}
-{{- if and $legacyKubernetesSecrets.enabled $legacyVault.enabled -}}
-{{- fail "only one external server.credentialDrivers backend can be enabled at a time" -}}
+{{- $vaultTable := get $config "openshell.credential_drivers.vault" | default dict -}}
+{{- $vaultReadOnly := or (eq (get $vaultTable "read_only" | toString) "true") (and $legacyVault.enabled $legacyVault.readOnly) -}}
+{{- if gt (len $configuredCredentialDrivers) 1 -}}
+{{- $readOnlyPair := and (eq (len $configuredCredentialDrivers) 2) (has "vault" $configuredCredentialDrivers) (has "kubernetes-secrets" $configuredCredentialDrivers) $vaultReadOnly -}}
+{{- if not $readOnlyPair -}}
+{{- fail "gatewayConfig.openshell.gateway.credential_drivers may select only one backend (a read-only vault driver may accompany kubernetes-secrets)" -}}
+{{- end -}}
+{{- end -}}
+{{- if and $legacyKubernetesSecrets.enabled $legacyVault.enabled (not $vaultReadOnly) -}}
+{{- fail "only one external server.credentialDrivers backend can be enabled at a time (set server.credentialDrivers.vault.readOnly to combine read-only Vault references with Kubernetes Secret storage)" -}}
 {{- end -}}
 {{- if and (not $hasConfiguredCredentialDrivers) (eq (len $configuredCredentialDrivers) 0) -}}
-{{- if $legacyKubernetesSecrets.enabled -}}
+{{- if and $legacyKubernetesSecrets.enabled $legacyVault.enabled -}}
+{{- $_ := set $gatewayForCredentials "credential_drivers" (list "kubernetes-secrets" "vault") -}}
+{{- else if $legacyKubernetesSecrets.enabled -}}
 {{- $_ := set $gatewayForCredentials "credential_drivers" (list "kubernetes-secrets") -}}
 {{- else if $legacyVault.enabled -}}
 {{- $_ := set $gatewayForCredentials "credential_drivers" (list "vault") -}}
@@ -237,17 +244,22 @@ Top-level lists represent TOML arrays of tables and preserve their YAML order. *
 {{- range $legacyKey, $runtimeKey := dict "address" "address" "authMethod" "auth_method" "role" "role" -}}
 {{- if not (hasKey $vaultConfig $runtimeKey) -}}{{- $_ := set $vaultConfig $runtimeKey (get $legacyVault $legacyKey) -}}{{- end -}}
 {{- end -}}
-{{- range $legacyKey, $runtimeKey := dict "apiPathPrefix" "api_path_prefix" "mount" "mount" "kvVersion" "kv_version" "referencePathAllowlist" "reference_path_allowlist" "kubernetesAuthMount" "kubernetes_auth_mount" "serviceAccountTokenPath" "service_account_token_path" "tokenPath" "token_path" "timeoutSecs" "timeout_secs" -}}
+{{- range $legacyKey, $runtimeKey := dict "apiPathPrefix" "api_path_prefix" "mount" "mount" "kvVersion" "kv_version" "referencePathAllowlist" "reference_path_allowlist" "readOnly" "read_only" "kubernetesAuthMount" "kubernetes_auth_mount" "serviceAccountTokenPath" "service_account_token_path" "tokenPath" "token_path" "timeoutSecs" "timeout_secs" -}}
 {{- if and (get $legacyVault $legacyKey) (not (hasKey $vaultConfig $runtimeKey)) -}}{{- $_ := set $vaultConfig $runtimeKey (get $legacyVault $legacyKey) -}}{{- end -}}
 {{- end -}}
 {{- $_ := set $config "openshell.credential_drivers.vault" $vaultConfig -}}
 {{- end -}}
-{{/* External credential drivers own their storage. Do not configure the
-chart-managed encrypted database store when any driver is selected: its KEK
-environment variable is intentionally not mounted in that mode. */}}
+{{/* Storage-owning credential drivers own their storage. Do not configure the
+chart-managed encrypted database store when one is selected: its KEK
+environment variable is intentionally not mounted in that mode. A read-only
+vault driver owns no storage, so it alone keeps the default database store. */}}
 {{- $configuredGateway := get $config "openshell.gateway" | default dict -}}
 {{- $configuredCredentialDrivers := get $configuredGateway "credential_drivers" | default list -}}
-{{- if gt (len $configuredCredentialDrivers) 0 -}}
+{{- $storageCredentialDrivers := $configuredCredentialDrivers -}}
+{{- if eq (get (get $config "openshell.credential_drivers.vault" | default dict) "read_only" | toString) "true" -}}
+{{- $storageCredentialDrivers = without $configuredCredentialDrivers "vault" -}}
+{{- end -}}
+{{- if gt (len $storageCredentialDrivers) 0 -}}
 {{- $_ := unset $config "openshell.gateway.credential_storage" -}}
 {{- else if not (hasKey $config "openshell.gateway.credential_storage") -}}
 {{- $_ := set $config "openshell.gateway.credential_storage" (dict "key_encryption_key_env" (include "openshell.credentialStorageKeyEncryptionKeyEnvName" .)) -}}

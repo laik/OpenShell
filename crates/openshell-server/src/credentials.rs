@@ -40,7 +40,7 @@ use openshell_driver_db_credstore::{
     DbCredstoreWriteCondition, StoredCredentialObject,
 };
 use openshell_driver_kubernetes_secrets::KubernetesSecretsCredentialDriver;
-use openshell_driver_vault::VaultCredentialDriver;
+use openshell_driver_vault::{VaultCredentialDriver, is_reference_value};
 use sha2::{Digest, Sha256};
 #[cfg(unix)]
 use tokio::net::UnixStream;
@@ -156,7 +156,7 @@ impl CredentialRuntime {
         config: &Config,
         store: Option<Arc<Store>>,
     ) -> CoreResult<Self> {
-        let registry = CredentialDriverRegistry::from_config(config)?;
+        let registry = CredentialDriverRegistry::from_config(config, false)?;
         let mut drivers = BTreeMap::new();
         connect_default_credential_store(
             &mut drivers,
@@ -205,7 +205,16 @@ impl CredentialRuntime {
         config_file: Option<&crate::config_file::ConfigFile>,
         store: Option<Arc<Store>>,
     ) -> CoreResult<Self> {
-        let registry = CredentialDriverRegistry::from_config(config)?;
+        let vault_read_only = config_file
+            .and_then(|file| {
+                file.openshell
+                    .credential_drivers
+                    .get(VaultCredentialDriver::NAME)
+            })
+            .and_then(|value| value.get("read_only"))
+            .and_then(toml::Value::as_bool)
+            .unwrap_or(false);
+        let registry = CredentialDriverRegistry::from_config(config, vault_read_only)?;
         let mut drivers = BTreeMap::new();
         let mut driver_processes = Vec::new();
         let mut negotiated_extensions = Vec::new();
@@ -351,13 +360,18 @@ impl CredentialRuntime {
         if credentials.is_empty() {
             return Ok(HashMap::new());
         }
-        let driver_name = self.registry.storage_owner_name();
-        let driver = self.connected_driver(&driver_name)?;
-
-        let futures = credentials.iter().map(|(credential_key, value)| {
-            let driver_name = driver_name.clone();
-            let driver = driver.clone();
-            async move {
+        let storage_owner = self.registry.storage_owner_name();
+        let mut futures = Vec::with_capacity(credentials.len());
+        for (credential_key, value) in credentials {
+            // Read-only Vault owns no managed storage: reference values still
+            // route to the Vault driver, everything else uses the storage owner.
+            let driver_name = if self.registry.vault_read_only() && is_reference_value(value) {
+                VaultCredentialDriver::NAME.to_string()
+            } else {
+                storage_owner.clone()
+            };
+            let driver = self.connected_driver(&driver_name)?;
+            futures.push(async move {
                 let existing_handle = existing_handles
                     .get(credential_key)
                     .filter(|handle| normalize_driver_name(&handle.driver) == driver_name)
@@ -394,8 +408,8 @@ impl CredentialRuntime {
                     .await?;
                 }
                 Ok::<_, Status>((credential_key.clone(), handle))
-            }
-        });
+            });
+        }
         let results = futures::future::join_all(futures).await;
 
         let mut successes = HashMap::new();
@@ -871,10 +885,13 @@ fn unknown_credential_driver_error(driver_name: &str) -> Error {
 pub struct CredentialDriverRegistry {
     enabled: BTreeSet<String>,
     default_driver: Option<String>,
+    /// A read-only Vault driver resolves `vault://` references but owns no
+    /// managed storage; gateway-managed secrets use the no-Vault storage path.
+    vault_read_only: bool,
 }
 
 impl CredentialDriverRegistry {
-    pub fn from_config(config: &Config) -> CoreResult<Self> {
+    pub fn from_config(config: &Config, vault_read_only: bool) -> CoreResult<Self> {
         let mut enabled = BTreeSet::new();
         for driver in &config.credential_drivers {
             let driver = normalize_driver_name(driver);
@@ -906,34 +923,53 @@ impl CredentialDriverRegistry {
             )));
         }
 
-        if enabled.len() > 1 {
+        let vault_read_only = vault_read_only && enabled.contains(VaultCredentialDriver::NAME);
+        if vault_read_only && default_driver.as_deref() == Some(VaultCredentialDriver::NAME) {
             return Err(Error::config(
-                "credential_drivers supports at most one enabled credential driver",
+                "default_credential_driver cannot be the read-only vault driver",
+            ));
+        }
+        let storage_drivers = enabled
+            .iter()
+            .filter(|driver| !(vault_read_only && *driver == VaultCredentialDriver::NAME))
+            .count();
+        if storage_drivers > 1 {
+            return Err(Error::config(
+                "credential_drivers supports at most one enabled credential driver (a read-only vault driver may be enabled alongside it)",
             ));
         }
 
         Ok(Self {
             enabled,
             default_driver,
+            vault_read_only,
         })
     }
 
+    fn vault_read_only(&self) -> bool {
+        self.vault_read_only
+    }
+
+    fn is_storage_driver(&self, driver: &str) -> bool {
+        !(self.vault_read_only && driver == VaultCredentialDriver::NAME)
+    }
+
     pub fn storage_owner_name(&self) -> String {
-        if self.enabled.is_empty() {
-            return DbCredstoreCredentialDriver::NAME.to_string();
-        }
         if let Some(default_driver) = self.default_driver.clone() {
             return default_driver;
         }
         self.enabled
             .iter()
-            .next()
-            .expect("enabled is non-empty")
-            .clone()
+            .find(|driver| self.is_storage_driver(driver))
+            .cloned()
+            .unwrap_or_else(|| DbCredstoreCredentialDriver::NAME.to_string())
     }
 
     fn requires_default_store(&self) -> bool {
-        self.enabled.is_empty()
+        !self
+            .enabled
+            .iter()
+            .any(|driver| self.is_storage_driver(driver))
     }
 
     pub fn validate_provider_handles(&self, provider: &Provider) -> Result<(), Status> {
@@ -2138,7 +2174,7 @@ mod tests {
 
     #[test]
     fn registry_defaults_to_internal_credential_storage() {
-        let registry = CredentialDriverRegistry::from_config(&Config::new(None)).unwrap();
+        let registry = CredentialDriverRegistry::from_config(&Config::new(None), false).unwrap();
 
         assert_eq!(
             registry.storage_owner_name().as_str(),
@@ -2165,7 +2201,7 @@ mod tests {
 
     #[test]
     fn registry_allows_legacy_inline_credentials_with_default_driver() {
-        let registry = CredentialDriverRegistry::from_config(&Config::new(None)).unwrap();
+        let registry = CredentialDriverRegistry::from_config(&Config::new(None), false).unwrap();
 
         registry
             .validate_provider_handles(&Provider::default())
@@ -2176,7 +2212,7 @@ mod tests {
     fn registry_rejects_default_driver_without_external_driver() {
         let config = Config::new(None).with_default_credential_driver(Some("vault"));
 
-        let err = CredentialDriverRegistry::from_config(&config).unwrap_err();
+        let err = CredentialDriverRegistry::from_config(&config, false).unwrap_err();
 
         assert!(err.to_string().contains("default_credential_driver"));
         assert!(err.to_string().contains("requires credential_drivers"));
@@ -2185,7 +2221,7 @@ mod tests {
     #[test]
     fn registry_rejects_empty_handle_driver() {
         let config = Config::new(None).with_credential_drivers(["test-static"]);
-        let registry = CredentialDriverRegistry::from_config(&config).unwrap();
+        let registry = CredentialDriverRegistry::from_config(&config, false).unwrap();
 
         let err = registry
             .validate_provider_handles(&provider_with_handle("", "openai/API_KEY"))
@@ -2198,7 +2234,7 @@ mod tests {
     #[test]
     fn registry_rejects_empty_handle_value() {
         let config = Config::new(None).with_credential_drivers(["test-static"]);
-        let registry = CredentialDriverRegistry::from_config(&config).unwrap();
+        let registry = CredentialDriverRegistry::from_config(&config, false).unwrap();
 
         let err = registry
             .validate_provider_handles(&provider_with_handle("test-static", ""))
@@ -2211,7 +2247,7 @@ mod tests {
     #[test]
     fn registry_rejects_unknown_handle_driver() {
         let config = Config::new(None).with_credential_drivers(["test-static"]);
-        let registry = CredentialDriverRegistry::from_config(&config).unwrap();
+        let registry = CredentialDriverRegistry::from_config(&config, false).unwrap();
 
         let err = registry
             .validate_provider_handles(&provider_with_handle("vault", "openai/API_KEY"))
@@ -2227,7 +2263,7 @@ mod tests {
             .with_credential_drivers(["test-static"])
             .with_default_credential_driver(Some("vault"));
 
-        let err = CredentialDriverRegistry::from_config(&config).unwrap_err();
+        let err = CredentialDriverRegistry::from_config(&config, false).unwrap_err();
 
         assert!(err.to_string().contains("default_credential_driver"));
         assert!(err.to_string().contains("not listed"));
@@ -2237,7 +2273,60 @@ mod tests {
     fn registry_rejects_multiple_enabled_drivers() {
         let config = Config::new(None).with_credential_drivers(["test-static", "vault"]);
 
-        let err = CredentialDriverRegistry::from_config(&config).unwrap_err();
+        let err = CredentialDriverRegistry::from_config(&config, false).unwrap_err();
+
+        assert!(err.to_string().contains("at most one"));
+    }
+
+    #[test]
+    fn registry_read_only_vault_falls_back_to_default_storage() {
+        let config = Config::new(None).with_credential_drivers(["vault"]);
+
+        let registry = CredentialDriverRegistry::from_config(&config, true).unwrap();
+
+        assert_eq!(
+            registry.storage_owner_name(),
+            DbCredstoreCredentialDriver::NAME
+        );
+        assert!(registry.requires_default_store());
+        registry
+            .validate_provider_handles(&provider_with_handle("vault", "v1:ref:secret/app#value"))
+            .expect("read-only vault handles stay resolvable");
+    }
+
+    #[test]
+    fn registry_read_only_vault_allows_a_storage_driver() {
+        let config = Config::new(None).with_credential_drivers(["kubernetes-secrets", "vault"]);
+
+        let registry = CredentialDriverRegistry::from_config(&config, true).unwrap();
+
+        assert_eq!(
+            registry.storage_owner_name(),
+            KubernetesSecretsCredentialDriver::NAME
+        );
+        assert!(!registry.requires_default_store());
+    }
+
+    #[test]
+    fn registry_rejects_read_only_vault_as_default_driver() {
+        let config = Config::new(None)
+            .with_credential_drivers(["vault"])
+            .with_default_credential_driver(Some("vault"));
+
+        let err = CredentialDriverRegistry::from_config(&config, true).unwrap_err();
+
+        assert!(err.to_string().contains("read-only"));
+    }
+
+    #[test]
+    fn registry_rejects_two_storage_drivers_alongside_read_only_vault() {
+        let config = Config::new(None).with_credential_drivers([
+            "kubernetes-secrets",
+            "test-static",
+            "vault",
+        ]);
+
+        let err = CredentialDriverRegistry::from_config(&config, true).unwrap_err();
 
         assert!(err.to_string().contains("at most one"));
     }
@@ -2431,6 +2520,83 @@ token_path = {token_path}
             .unwrap();
 
         assert!(runtime.stores_provider_credentials());
+    }
+
+    #[tokio::test]
+    async fn read_only_vault_routes_references_to_vault_and_values_to_storage_owner() {
+        let token_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(token_file.path(), "dev-token").unwrap();
+        let config = Config::new(None).with_credential_drivers(["test-static", "vault"]);
+        let token_path = toml_path(token_file.path());
+        let file = config_file(&format!(
+            r#"
+[openshell.credential_drivers.vault]
+address = "http://127.0.0.1:8200"
+auth_method = "token_file"
+token_path = {token_path}
+read_only = true
+reference_path_allowlist = ["secret/myapp/"]
+"#,
+        ));
+        let store = Arc::new(crate::persistence::test_store().await);
+        let runtime = CredentialRuntime::from_config_file_with_store(&config, Some(&file), store)
+            .await
+            .unwrap();
+
+        let stored = runtime
+            .store_provider_credentials(
+                "openai-local",
+                "test-workspace",
+                "test-provider-id",
+                &HashMap::from([
+                    ("API_KEY".to_string(), "sk-test".to_string()),
+                    (
+                        "REF_KEY".to_string(),
+                        "vault://secret/myapp/token#value".to_string(),
+                    ),
+                ]),
+                &HashMap::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(stored["API_KEY"].driver, "test-static");
+        assert_eq!(stored["REF_KEY"].driver, "vault");
+        assert!(stored["REF_KEY"].handle.starts_with("v1:ref:"));
+    }
+
+    #[tokio::test]
+    async fn read_only_vault_alone_stores_managed_values_in_default_storage() {
+        let token_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(token_file.path(), "dev-token").unwrap();
+        let config = Config::new(None).with_credential_drivers(["vault"]);
+        let token_path = toml_path(token_file.path());
+        let file = config_file(&format!(
+            r#"
+[openshell.credential_drivers.vault]
+address = "http://127.0.0.1:8200"
+auth_method = "token_file"
+token_path = {token_path}
+read_only = true
+"#,
+        ));
+        let store = Arc::new(crate::persistence::test_store().await);
+        let runtime = CredentialRuntime::from_config_file_with_store(&config, Some(&file), store)
+            .await
+            .unwrap();
+
+        let stored = runtime
+            .store_provider_credentials(
+                "openai-local",
+                "test-workspace",
+                "test-provider-id",
+                &HashMap::from([("API_KEY".to_string(), "sk-test".to_string())]),
+                &HashMap::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(stored["API_KEY"].driver, DbCredstoreCredentialDriver::NAME);
     }
 
     #[tokio::test]

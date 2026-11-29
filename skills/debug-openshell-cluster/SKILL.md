@@ -200,6 +200,18 @@ Check the allowlist entries match at path-segment boundaries and that the
 external secret exists and is readable by the driver's Vault role; a missing
 path or field fails credential supply with `not_found`.
 
+With `read_only = true` (`server.credentialDrivers.vault.readOnly` in Helm), the
+gateway never writes or deletes Vault secrets. A `failed_precondition`
+mentioning `read-only` on provider create/update means the request submitted a
+managed credential value; use a `vault://` reference instead. Gateway-managed
+secrets such as sandbox SSH host keys use the storage path selected without
+Vault: the `kubernetes-secrets` driver when enabled alongside read-only Vault,
+otherwise the encrypted database store. New managed writes never reach Vault
+in this mode; `openshell/` secrets left from a writable configuration remain
+until the external owning system removes them (gateway deletion logs a
+warning instead of deleting). If new SSH host keys appear in Vault, check
+`read_only` in the rendered `gateway.toml`.
+
 For configured gateway interceptors, inspect `[[openshell.gateway.interceptors]]`, their Unix or network endpoints, and gateway startup logs:
 
 ```bash
