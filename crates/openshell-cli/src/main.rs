@@ -2634,6 +2634,12 @@ enum SecretCommands {
         #[arg(long = "value-file", value_name = "PATH")]
         value_file: Option<PathBuf>,
 
+        /// Reference an existing Vault KV secret instead of supplying a value:
+        /// vault://<mount>/<path>[?kv=1|2]#<field>. The gateway reads it
+        /// read-only at use time; the value never enters OpenShell storage.
+        #[arg(long = "vault-ref", value_name = "URI")]
+        vault_ref: Option<String>,
+
         /// Token endpoint provider refresh may send the value to. Repeatable;
         /// cannot be changed after creation. Omit for a reveal-only secret.
         #[arg(long = "allowed-endpoint", value_name = "URL")]
@@ -2666,6 +2672,11 @@ enum SecretCommands {
         /// any trailing newline. Write it with `printf '%s'` to avoid one.
         #[arg(long = "value-file", value_name = "PATH")]
         value_file: Option<PathBuf>,
+
+        /// Point the secret at a different Vault KV reference
+        /// (vault://<mount>/<path>[?kv=1|2]#<field>), resolved read-only.
+        #[arg(long = "vault-ref", value_name = "URI")]
+        vault_ref: Option<String>,
 
         /// New description.
         #[arg(long)]
@@ -4429,6 +4440,7 @@ async fn run_async() -> Result<()> {
                     name,
                     value_env,
                     value_file,
+                    vault_ref,
                     allowed_endpoints,
                     description,
                     labels,
@@ -4442,6 +4454,7 @@ async fn run_async() -> Result<()> {
                             value: run::SecretValueSource {
                                 env: value_env.as_deref(),
                                 file: value_file.as_deref(),
+                                vault_ref: vault_ref.as_deref(),
                             },
                             allowed_endpoints: &allowed_endpoints,
                             labels: &labels,
@@ -4456,6 +4469,7 @@ async fn run_async() -> Result<()> {
                     name,
                     value_env,
                     value_file,
+                    vault_ref,
                     description,
                     labels,
                     output,
@@ -4467,6 +4481,7 @@ async fn run_async() -> Result<()> {
                             value: run::SecretValueSource {
                                 env: value_env.as_deref(),
                                 file: value_file.as_deref(),
+                                vault_ref: vault_ref.as_deref(),
                             },
                             description: description.as_deref(),
                             labels: labels.as_deref(),

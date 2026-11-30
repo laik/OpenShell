@@ -21,13 +21,27 @@ use std::path::Path;
 pub struct SecretValueSource<'a> {
     pub env: Option<&'a str>,
     pub file: Option<&'a Path>,
+    pub vault_ref: Option<&'a str>,
 }
 
 impl SecretValueSource<'_> {
     fn read(self) -> Result<Option<String>> {
-        match (self.env, self.file) {
-            (Some(_), Some(_)) => Err(miette!("pass only one of --value-env and --value-file")),
-            (Some(var), None) => {
+        if [
+            self.env.is_some(),
+            self.file.is_some(),
+            self.vault_ref.is_some(),
+        ]
+        .iter()
+        .filter(|given| **given)
+        .count()
+            > 1
+        {
+            return Err(miette!(
+                "pass only one of --value-env, --value-file, and --vault-ref"
+            ));
+        }
+        match (self.env, self.file, self.vault_ref) {
+            (Some(var), None, None) => {
                 let value = std::env::var(var)
                     .map_err(|_| miette!("--value-env requires local env var '{var}' to be set"))?;
                 if value.is_empty() {
@@ -35,7 +49,7 @@ impl SecretValueSource<'_> {
                 }
                 Ok(Some(value))
             }
-            (None, Some(path)) => {
+            (None, Some(path), None) => {
                 // Stored exactly as read, including any trailing newline, so
                 // a revealed value matches the file. Same as --value-env.
                 let value = std::fs::read_to_string(path)
@@ -46,7 +60,16 @@ impl SecretValueSource<'_> {
                 }
                 Ok(Some(value))
             }
-            (None, None) => Ok(None),
+            (None, None, Some(uri)) => {
+                if !uri.starts_with("vault://") {
+                    return Err(miette!(
+                        "--vault-ref must be vault://<mount>/<path>[?kv=1|2]#<field>"
+                    ));
+                }
+                Ok(Some(uri.to_string()))
+            }
+            (None, None, None) => Ok(None),
+            _ => unreachable!("exclusivity checked above"),
         }
     }
 }
@@ -69,7 +92,7 @@ pub async fn secret_create(
     let value = input
         .value
         .read()?
-        .ok_or_else(|| miette!("pass --value-env or --value-file"))?;
+        .ok_or_else(|| miette!("pass --value-env, --value-file, or --vault-ref"))?;
     let labels = parse_key_value_pairs(input.labels, "--label")?;
     let mut client = grpc_client(server, tls).await?;
     let secret = client
@@ -366,6 +389,7 @@ mod tests {
         let file = SecretValueSource {
             env: None,
             file: Some(&path),
+            vault_ref: None,
         };
         assert_eq!(
             file.read().unwrap().as_deref(),
@@ -376,12 +400,38 @@ mod tests {
         let both = SecretValueSource {
             env: Some("OPENSHELL_UNUSED"),
             file: Some(&path),
+            vault_ref: None,
         };
         assert!(both.read().is_err());
         assert!(SecretValueSource::default().read().unwrap().is_none());
 
         std::fs::write(&path, "").unwrap();
         assert!(file.read().is_err(), "an empty value is rejected");
+    }
+
+    #[test]
+    fn vault_ref_source_passes_the_uri_and_stays_exclusive() {
+        let reference = SecretValueSource {
+            vault_ref: Some("vault://secret/tenant-a/github#client_secret"),
+            ..Default::default()
+        };
+        assert_eq!(
+            reference.read().unwrap().as_deref(),
+            Some("vault://secret/tenant-a/github#client_secret")
+        );
+
+        let mixed = SecretValueSource {
+            env: Some("OPENSHELL_UNUSED"),
+            vault_ref: Some("vault://secret/app#value"),
+            ..Default::default()
+        };
+        assert!(mixed.read().is_err());
+
+        let bad_scheme = SecretValueSource {
+            vault_ref: Some("https://vault.example.com/secret/app"),
+            ..Default::default()
+        };
+        assert!(bad_scheme.read().is_err());
     }
 
     #[test]

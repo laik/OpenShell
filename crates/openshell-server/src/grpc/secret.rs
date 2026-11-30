@@ -1125,6 +1125,106 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn vault_reference_secret_stores_a_reference_and_resolves_live() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock = MockServer::start().await;
+        // Any write or delete against Vault is a test failure.
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&mock)
+            .await;
+        Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/secret/data/tenant-a/github"))
+            .and(header("x-vault-token", "dev-token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": { "data": { "client_secret": "published-v1" } }
+            })))
+            .up_to_n_times(1)
+            .mount(&mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/secret/data/tenant-a/github"))
+            .and(header("x-vault-token", "dev-token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": { "data": { "client_secret": "published-v2" } }
+            })))
+            .mount(&mock)
+            .await;
+
+        let token = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(token.path(), "dev-token").unwrap();
+        let config = openshell_core::Config::new(None).with_credential_drivers(["vault"]);
+        let file: crate::config_file::ConfigFile = toml::from_str(&format!(
+            r#"
+[openshell.credential_drivers.vault]
+address = "{}"
+auth_method = "token_file"
+token_path = "{}"
+reference_path_allowlist = ["secret/tenant-a/"]
+"#,
+            mock.uri(),
+            token.path().display()
+        ))
+        .unwrap();
+        let mut state = enabled_state().await;
+        let mutable = Arc::get_mut(&mut state).expect("test state is not shared yet");
+        mutable.credentials = crate::credentials::CredentialRuntime::from_config_file_with_store(
+            &config,
+            Some(&file),
+            mutable.store.clone(),
+        )
+        .await
+        .unwrap();
+
+        create(
+            &state,
+            "github-client",
+            "vault://secret/tenant-a/github#client_secret",
+        )
+        .await;
+        let stored = stored(&state, "github-client")
+            .await
+            .expect("stored secret");
+        let handle = stored.value_handle.clone().expect("value handle");
+        assert_eq!(handle.driver, "vault");
+        assert!(
+            handle.handle.starts_with("v1:ref:"),
+            "a reference handle, not a managed Vault object"
+        );
+
+        assert_eq!(
+            resolve_value(&state, &stored, &handle).await.unwrap(),
+            "published-v1"
+        );
+        // An external rotation reaches the next resolution with no update.
+        assert_eq!(
+            resolve_value(&state, &stored, &handle).await.unwrap(),
+            "published-v2"
+        );
+
+        handle_delete_secret(
+            &state,
+            authed_request(DeleteSecretRequest {
+                workspace_scope: Some(workspace_selector("default".to_string())),
+                name: "github-client".to_string(),
+                allow_missing: false,
+                request_id: String::new(),
+            }),
+        )
+        .await
+        .expect("delete secret");
+        // The mock verifies on drop that no POST/DELETE ever reached Vault.
+    }
+
+    #[tokio::test]
     async fn create_requires_operator_activation() {
         let state = test_server_state().await;
         let err = handle_create_secret(&state, authed_request(create_request("acme", "s3cret")))
